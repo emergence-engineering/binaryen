@@ -191,12 +191,15 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
     if (curr->isDelegate() || insideAncestorCatch()) {
       return;
     }
-    // LLVM keeps C++ catch values in locals, so void/unreachable covers the cases; a concrete
-    // result type would need routing the body value through a temp local (unhandled).
-    if (curr->type != Type::none && curr->type != Type::unreachable) {
+    // A concrete-result-typed escape target is handled by routing the body/handler value through a
+    // $result local (below). LLVM usually keeps C++ catch values in locals (→ void/unreachable
+    // try), but an optimized try can yield a value directly. Only a non-defaultable result type
+    // (which cannot be a plain local) is skipped.
+    bool valueTyped = curr->type != Type::none && curr->type != Type::unreachable;
+    if (valueTyped && !curr->type.isDefaultable()) {
       if (hoistDebug()) {
-        std::cerr << "[hoist] skip escape-target " << curr->name << ": concrete result type "
-                  << curr->type.toString() << "\n";
+        std::cerr << "[hoist] skip escape-target " << curr->name
+                  << ": non-defaultable result type " << curr->type.toString() << "\n";
       }
       return;
     }
@@ -261,16 +264,22 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
 
     if (hoistDebug()) {
       std::cerr << "[hoist] escape-target try=" << curr->name << " sites=" << sites.size()
+                << " type=" << curr->type.toString()
                 << " fn=" << getFunction()->name.toString() << "\n";
     }
 
     Builder builder(*getModule());
+    Type blockType = valueTyped ? curr->type : Type::none;
     Index flag = Builder::addVar(getFunction(), Type::i32);
+    Index resultLocal = valueTyped ? Builder::addVar(getFunction(), curr->type) : Index(0);
     Name doneLabel(std::string("__hoist_done_") + std::to_string(labelCounter++));
     Name escLabel(std::string("__hoist_esc_") + std::to_string(labelCounter++));
 
     std::vector<Expression*> dispatch;
-    bool single = sites.size() == 1;
+    // The void single-arm case uses a bare trailing handler. A value-typed target always routes
+    // every handler's value into $result through per-arm br_if-skip blocks (the value must flow to
+    // the block result), so it never uses the bare form.
+    bool bareSingle = sites.size() == 1 && !valueTyped;
     int n = 0;
     for (auto& [owner, idx] : sites) {
       ++n;
@@ -285,12 +294,16 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
       rw.cppTag = cppTag;
       rw.walk(handler);
 
+      // For a value-typed target the handler's value is what the whole expression yields, so route
+      // it through $result.
+      Expression* h = valueTyped ? builder.makeLocalSet(resultLocal, handler) : handler;
+
       // The handler must be reachable by FALL-THROUGH for Asyncify's rewind to fast-forward into
-      // it. A bare handler (single arm) or a `br_if`-skip guard (multi-arm) works — but NOT an
+      // it. A bare handler (void single arm) or a `br_if`-skip guard works — but NOT an
       // `if (flag==n) …`, because Asyncify wraps the `if` in `if (state==Normal)` and skips its
       // body on rewind, so the suspend inside it is never re-entered.
-      if (single) {
-        dispatch.push_back(handler);
+      if (bareSingle) {
+        dispatch.push_back(h);
       } else {
         Name skip(std::string("__hoist_skip_") + std::to_string(labelCounter++));
         dispatch.push_back(builder.makeBlock(
@@ -300,7 +313,7 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
                               builder.makeBinary(NeInt32,
                                                  builder.makeLocalGet(flag, Type::i32),
                                                  builder.makeConst(Literal(int32_t(n))))),
-            handler},
+            h},
           Type::none));
       }
 
@@ -317,26 +330,38 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
         builder.makeBreak(escLabel)});
     }
 
-    // block $done { $flag = 0; <escape target>; br_if $done if $flag == 0; inline handlers }
+    // block $done { $flag = 0; (block $esc <escape target>); skip handlers if no exception; ... }
     std::vector<Expression*> stmts;
     stmts.push_back(builder.makeLocalSet(flag, builder.makeConst(Literal(int32_t(0)))));
     // Build a FRESH Try (like the per-try pass) rather than reusing curr: a reused node carries
     // stale cached state, and per-try (which makeTry's a fresh node) is the form proven to work.
     std::vector<Name> escTags(curr->catchTags.begin(), curr->catchTags.end());
     std::vector<Expression*> escBodies(curr->catchBodies.begin(), curr->catchBodies.end());
-    Expression* escTry = builder.makeTry(curr->name, curr->body, escTags, escBodies, Type::none);
-    // Wrap in block $esc: a caught arm br's here to land just before the dispatch, past any
-    // trailing catch_all code. The normal (no-exception) path falls through the block the same way.
-    stmts.push_back(builder.makeBlock(escLabel, std::vector<Expression*>{escTry}, Type::none));
-    stmts.push_back(builder.makeBreak(
-      doneLabel, nullptr,
-      builder.makeUnary(EqZInt32, builder.makeLocalGet(flag, Type::i32))));
+    Expression* escTry = builder.makeTry(curr->name, curr->body, escTags, escBodies, blockType);
+    // Wrap in block $esc: a caught arm br's here to land just before the dispatch, past any trailing
+    // catch_all code. The normal (no-exception) path falls through the same way. For a value-typed
+    // target the no-exception body value is captured into $result here; a caught arm br's out
+    // (skipping this set) and the dispatch writes $result instead.
+    Expression* escContent =
+      valueTyped ? (Expression*)builder.makeLocalSet(resultLocal, escTry) : escTry;
+    stmts.push_back(builder.makeBlock(escLabel, std::vector<Expression*>{escContent}, Type::none));
+    if (!valueTyped) {
+      // void: no exception (flag == 0) → skip all handlers.
+      stmts.push_back(builder.makeBreak(
+        doneLabel, nullptr,
+        builder.makeUnary(EqZInt32, builder.makeLocalGet(flag, Type::i32))));
+    }
     for (auto* d : dispatch) {
       stmts.push_back(d);
     }
+    if (valueTyped) {
+      // The routed value is the block's result; each per-arm skip-block self-guards on $flag, so no
+      // global skip is needed (with no exception every guard skips and $result keeps the body value).
+      stmts.push_back(builder.makeLocalGet(resultLocal, curr->type));
+    }
 
     changed = true;
-    replaceCurrent(builder.makeBlock(doneLabel, stmts, Type::none));
+    replaceCurrent(builder.makeBlock(doneLabel, stmts, blockType));
   }
 };
 
