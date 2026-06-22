@@ -1,40 +1,53 @@
 /*
  * Catch-arm hoisting: a PRE-pass for `--asyncify`.
  *
- * Asyncify cannot suspend from inside a wasm exception-handling `catch` arm — the
- * AsyncifyFlow walker skips catchBodies, because rewind cannot "fall into" a catch
- * handler (Binaryen #4470). KiCad hits this: error dialogs (Asyncify suspensions)
- * opened from C++ catch blocks. See docs/features/wasm-exceptions/05-asyncify-fork-design.md.
+ * Asyncify cannot suspend from inside a wasm exception-handling `catch` arm — the AsyncifyFlow
+ * walker skips catchBodies, because rewind cannot "fall into" a catch handler (Binaryen #4470).
+ * KiCad hits this: error dialogs (Asyncify suspensions) opened from C++ catch blocks. See
+ * docs/features/wasm-exceptions/05-asyncify-fork-design.md and 07-spike-results-and-opinion.md.
  *
- * This pass OUTLINES a C++ catch arm that contains a suspending call to ordinary
- * straight-line code AFTER the try, so stock `--asyncify` (run afterwards) instruments
- * it for free:
+ * This pass OUTLINES C++ catch handlers to ordinary straight-line code after the try, so stock
+ * `--asyncify` (run afterwards) instruments them for free. It works per ESCAPE TARGET: a try that
+ * is not itself inside another try's catch body (i.e. it sits in instrumentable code). For each
+ * escape target it hoists every cpp-tag catch arm in its catch region — the target's own arms AND
+ * arms of tries NESTED inside its catch bodies — past the target. The latter is what handles the
+ * common shape where the try body has a local with a destructor: LLVM nests the C++ catch inside
+ * the cleanup `catch_all` (`catch_all { ~g; try { rethrow } catch $cpp { ... } }`).
  *
- *   (try $L (do BODY) (catch $cpp HANDLER))
- * becomes
+ *   becomes, for an escape target $T with cpp arms collected as 1..N:
+ *
  *   (block $done
- *     (local.set $inCatch (i32.const 0))
- *     (try $L (do BODY)
- *          (catch $cpp (local.set $exn (pop i32))      ;; capture payload
- *                      (local.set $inCatch (i32.const 1))))
- *     (br_if $done (i32.eqz (local.get $inCatch)))      ;; no exception → skip handler
- *     HANDLER')                                          ;; hoisted, plain code
+ *     (local.set $flag (i32.const 0))
+ *     (block $esc $T)    ;; each cpp arm rewritten to capture the payload, set the flag, and br:
+ *                        ;;   (local.set $exn_i (pop)) (local.set $flag i) (br $esc)
+ *     (br_if $done (i32.eqz (local.get $flag)))   ;; no exception → skip handlers
+ *     HANDLER1' ...)     ;; one bare handler, or per-arm br_if-skip guards for >1 arm
  *
- * HANDLER' = HANDLER with the payload `pop` replaced by `(local.get $exn)`, and any
- * `rethrow $L` (the personality no-match path) translated to `(throw $cpp (local.get $exn))`
- * (sound for the C++ tag: the i32 payload IS the exception identity).
+ * A caught arm br's out of $esc (past $T) and falls through to its handler. The br is essential for
+ * the catch_all case: there the cpp catch is nested inside the cleanup catch_all, whose body has
+ * trailing code (e.g. (unreachable)) that assumed the original handler diverged — completing into
+ * it would trap, so we branch straight past the whole try. The handler is reached by FALL-THROUGH
+ * after $esc (never inside an `if`, whose body Asyncify skips on rewind), so stock Asyncify rewinds
+ * it. Each HANDLERi' has the payload `pop` replaced by `(local.get $exn_i)` and any `rethrow` of
+ * its owning try replaced by `(throw $cpp (local.get $exn_i))`.
  *
- * Scope (MVP — matches the suspend-in-catch sites the spike targets): a Try with exactly
- * one catch arm whose tag has a single i32 param (the C++ exception tag), no catch_all,
- * void result type, and a directly-reachable suspending import call in the arm. Anything
- * else is left untouched (Asyncify's asserts tripwire still guards genuine catch_all /
- * cleanup-pad suspends, which KiCad does not do).
+ * Deferral: a cpp catch is hoisted on its OWN try unless it sits in an ancestor's cleanup
+ * `catch_all` (the destructor case above), where it is instead deferred to and hoisted past that
+ * ancestor escape target. Deferring a cpp catch in a REGULAR catch body would drop it (nothing
+ * would then hoist it) — that was a bug; deferral is gated to catch_all cleanup pads only.
+ *
+ * Scope: cpp tag = a tag with a single i32 param. Escape targets with a concrete result type are
+ * skipped (LLVM keeps catch values in locals, so void/unreachable covers the C++ cases). hoist-all
+ * by default; HOIST_ONLY_SUSPEND restricts to arms with a directly-reachable suspending import.
  */
 
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include <ir/utils.h>
 #include <pass.h>
 #include <wasm-builder.h>
 #include <wasm.h>
@@ -48,8 +61,12 @@ static bool hoistDebug() {
   return on;
 }
 
-// True if a subtree directly calls an import that suspends under Asyncify
-// (EM_ASYNC_JS `__asyncjs__*`, fibers, or JS-EH `invoke_*` trampolines).
+// The C++ exception tag: a tag whose payload is a single i32 (the exception pointer).
+static bool isCppTag(Module* module, Name tag) {
+  return module->getTag(tag)->params() == Type::i32;
+}
+
+// True if a subtree directly calls an import that suspends under Asyncify.
 struct SuspendCallFinder : public PostWalker<SuspendCallFinder> {
   Module* module = nullptr;
   bool found = false;
@@ -66,14 +83,25 @@ struct SuspendCallFinder : public PostWalker<SuspendCallFinder> {
   }
 };
 
-// In a hoisted handler: THIS arm's payload `pop` → `local.get $exn`; `rethrow $L` (no-match
-// path of the hoisted-from try) → `throw $cpp (local.get $exn)`. Pops belonging to NESTED
-// catches inside the handler must be left alone (they are still valid catch contexts), so we
-// skip any pop that has a Try ancestor within the arm.
+// Collects (owningTry, armIndex) for every cpp-tag catch arm reachable in the walked subtree.
+struct CppArmCollector : public PostWalker<CppArmCollector> {
+  Module* module = nullptr;
+  std::vector<std::pair<Try*, Index>> sites;
+  void visitTry(Try* curr) {
+    for (Index i = 0; i < curr->catchTags.size(); i++) {
+      if (isCppTag(module, curr->catchTags[i])) {
+        sites.push_back({curr, i});
+      }
+    }
+  }
+};
+
+// In a hoisted handler: THIS arm's payload pop -> local.get $exn (pops belonging to nested
+// catches are left alone); rethrow of the arm's owning try -> throw $cpp (local.get $exn).
 struct ArmRewriter : public ExpressionStackWalker<ArmRewriter> {
   Module* module = nullptr;
   Index exnLocal = 0;
-  Name tryName;
+  Name owningTry;
   Name cppTag;
   bool insideNestedTry() {
     for (auto* e : expressionStack) {
@@ -85,12 +113,12 @@ struct ArmRewriter : public ExpressionStackWalker<ArmRewriter> {
   }
   void visitPop(Pop* curr) {
     if (insideNestedTry()) {
-      return; // belongs to a nested catch — not this arm's payload
+      return;
     }
     replaceCurrent(Builder(*module).makeLocalGet(exnLocal, Type::i32));
   }
   void visitRethrow(Rethrow* curr) {
-    if (curr->target == tryName) {
+    if (curr->target == owningTry) {
       Builder b(*module);
       replaceCurrent(
         b.makeThrow(cppTag, std::vector<Expression*>{b.makeLocalGet(exnLocal, Type::i32)}));
@@ -98,9 +126,28 @@ struct ArmRewriter : public ExpressionStackWalker<ArmRewriter> {
   }
 };
 
+// Is a specific Try expression contained in a subtree?
+struct TryFinder : public PostWalker<TryFinder> {
+  Try* target = nullptr;
+  bool found = false;
+  void visitTry(Try* curr) {
+    if (curr == target) {
+      found = true;
+    }
+  }
+};
+
+static bool tryWithin(Try* needle, Expression* haystack) {
+  TryFinder f;
+  f.target = needle;
+  Expression* e = haystack;
+  f.walk(e);
+  return f.found;
+}
+
 } // anonymous namespace
 
-struct HoistCppCatches : public WalkerPass<PostWalker<HoistCppCatches>> {
+struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches>> {
   bool isFunctionParallel() override { return true; }
 
   std::unique_ptr<Pass> create() override {
@@ -108,102 +155,188 @@ struct HoistCppCatches : public WalkerPass<PostWalker<HoistCppCatches>> {
   }
 
   int labelCounter = 0;
+  bool changed = false;
+
+  // Reusing/mutating Try nodes in place leaves their cached `type` stale (e.g. an arm that
+  // returned made the try `unreachable`, but the rewritten arm completes, making it `none`).
+  // Asyncify keys off types, so re-finalize the whole function bottom-up after transforming.
+  void doWalkFunction(Function* func) {
+    changed = false;
+    WalkerPass<ExpressionStackWalker<HoistCppCatches>>::doWalkFunction(func);
+    if (changed) {
+      ReFinalize().walkFunctionInModule(func, getModule());
+    }
+  }
+
+  // Is the current expression reached through an ancestor try's catch body? Such tries are
+  // hoisted past their escape-target ancestor, not on their own.
+  // Defer to an ancestor escape target ONLY when curr sits in that ancestor's cleanup catch_all
+  // (the case-6 shape: LLVM nests the C++ catch inside the catch_all of a try whose body holds a
+  // destructible local). A cpp catch in a REGULAR catch body is hoisted on its own try — deferring
+  // those was the bug: nothing then hoisted them, so their suspends were dropped and rewind trapped.
+  bool insideAncestorCatch() {
+    for (Index i = 0; i + 1 < expressionStack.size(); i++) {
+      auto* anc = expressionStack[i]->dynCast<Try>();
+      if (!anc || !anc->hasCatchAll()) {
+        continue;
+      }
+      if (anc->catchBodies.back() == expressionStack[i + 1]) {
+        return true; // curr is inside the ancestor's catch_all cleanup pad
+      }
+    }
+    return false;
+  }
 
   void visitTry(Try* curr) {
-    if (hoistDebug() && curr->isCatch()) {
-      bool susp = false;
-      for (Index i = 0; i < curr->catchBodies.size(); i++) {
-        SuspendCallFinder f;
-        f.module = getModule();
-        f.walk(curr->catchBodies[i]);
-        if (f.found) {
-          susp = true;
+    if (curr->isDelegate() || insideAncestorCatch()) {
+      return;
+    }
+    // LLVM keeps C++ catch values in locals, so void/unreachable covers the cases; a concrete
+    // result type would need routing the body value through a temp local (unhandled).
+    if (curr->type != Type::none && curr->type != Type::unreachable) {
+      if (hoistDebug()) {
+        std::cerr << "[hoist] skip escape-target " << curr->name << ": concrete result type "
+                  << curr->type.toString() << "\n";
+      }
+      return;
+    }
+
+    // Collect cpp-catch arms in curr's CATCH region: curr's own arms + arms of nested tries.
+    std::vector<std::pair<Try*, Index>> sites;
+    for (Index i = 0; i < curr->catchTags.size(); i++) {
+      if (isCppTag(getModule(), curr->catchTags[i])) {
+        sites.push_back({curr, i});
+      }
+    }
+    for (auto* cb : curr->catchBodies) {
+      CppArmCollector collector;
+      collector.module = getModule();
+      Expression* e = cb;
+      collector.walk(e);
+      for (auto& s : collector.sites) {
+        sites.push_back(s);
+      }
+    }
+    if (sites.empty()) {
+      return;
+    }
+
+    // Keep only the OUTERMOST cpp arms; a cpp arm nested inside another collected arm is carried
+    // along when that arm is hoisted, so it must not be processed separately.
+    {
+      std::vector<std::pair<Try*, Index>> outer;
+      for (auto& s : sites) {
+        bool nested = false;
+        for (auto& o : sites) {
+          if (o.first == s.first && o.second == s.second) {
+            continue;
+          }
+          if (tryWithin(s.first, o.first->catchBodies[o.second])) {
+            nested = true;
+            break;
+          }
+        }
+        if (!nested) {
+          outer.push_back(s);
+        }
+      }
+      sites.swap(outer);
+    }
+
+    if (getenv("HOIST_ONLY_SUSPEND")) {
+      bool any = false;
+      for (auto& [owner, idx] : sites) {
+        SuspendCallFinder finder;
+        finder.module = getModule();
+        finder.walk(owner->catchBodies[idx]);
+        if (finder.found) {
+          any = true;
           break;
         }
       }
-      if (susp) {
-        std::cerr << "[hoist] DIAG suspend-in-catch try=" << curr->name
-                  << " type=" << curr->type.toString()
-                  << " nTags=" << curr->catchTags.size()
-                  << " catchAll=" << curr->hasCatchAll() << " fn="
-                  << getFunction()->name.toString() << "\n";
-      }
-    }
-    if (curr->isDelegate() || curr->catchTags.size() != 1 || curr->hasCatchAll()) {
-      return;
-    }
-    // none (void) and unreachable (always throws/returns) need no result routing.
-    // A concrete result type would require routing the body value through a temp local
-    // (the design's "fiddly-but-tractable" case) — unhandled for now.
-    if (curr->type != Type::none && curr->type != Type::unreachable) {
-      if (hoistDebug()) {
-        std::cerr << "[hoist] skip " << curr->name << ": concrete result type "
-                  << curr->type.toString() << " (unhandled)\n";
-      }
-      return;
-    }
-
-    Name cppTag = curr->catchTags[0];
-    if (getModule()->getTag(cppTag)->params() != Type::i32) {
-      return;
-    }
-
-    Expression* arm = curr->catchBodies[0];
-
-    // hoist-all by default: a transitive or virtual suspend in the arm (KiCad's real shape,
-    // catch -> DisplayErrorMessage -> ShowModal [vtable call_indirect] -> startModal) cannot be
-    // seen by direct-call detection. -O2 prunes the hoists that did not need it. Set
-    // HOIST_ONLY_SUSPEND to restrict to arms with a directly-reachable suspending import.
-    if (getenv("HOIST_ONLY_SUSPEND")) {
-      SuspendCallFinder finder;
-      finder.module = getModule();
-      finder.walk(arm);
-      if (!finder.found) {
+      if (!any) {
         return;
       }
     }
 
     if (hoistDebug()) {
-      std::cerr << "[hoist] hoisting catch arm of try " << curr->name << " in "
-                << getFunction()->name << "\n";
+      std::cerr << "[hoist] escape-target try=" << curr->name << " sites=" << sites.size()
+                << " fn=" << getFunction()->name.toString() << "\n";
     }
 
     Builder builder(*getModule());
-    Index exnLocal = Builder::addVar(getFunction(), Type::i32);
-    Index inCatchLocal = Builder::addVar(getFunction(), Type::i32);
-
-    // Rewrite the arm into the hoisted handler (pop → exn; rethrow $L → throw).
-    ArmRewriter rw;
-    rw.module = getModule();
-    rw.exnLocal = exnLocal;
-    rw.tryName = curr->name;
-    rw.cppTag = cppTag;
-    rw.walk(arm);
-
-    // Minimal catch arm: capture payload + set the flag (nothing suspendable left).
-    Expression* newArm = builder.makeBlock(std::vector<Expression*>{
-      builder.makeLocalSet(exnLocal, builder.makePop(Type::i32)),
-      builder.makeLocalSet(inCatchLocal, builder.makeConst(Literal(int32_t(1))))});
-
-    Try* newTry = builder.makeTry(curr->name,
-                                  curr->body,
-                                  std::vector<Name>{cppTag},
-                                  std::vector<Expression*>{newArm},
-                                  Type::none);
-
+    Index flag = Builder::addVar(getFunction(), Type::i32);
     Name doneLabel(std::string("__hoist_done_") + std::to_string(labelCounter++));
-    Expression* block = builder.makeBlock(
-      doneLabel,
-      std::vector<Expression*>{
-        builder.makeLocalSet(inCatchLocal, builder.makeConst(Literal(int32_t(0)))),
-        newTry,
-        builder.makeBreak(
-          doneLabel, nullptr,
-          builder.makeUnary(EqZInt32, builder.makeLocalGet(inCatchLocal, Type::i32))),
-        arm},
-      Type::none);
+    Name escLabel(std::string("__hoist_esc_") + std::to_string(labelCounter++));
 
-    replaceCurrent(block);
+    std::vector<Expression*> dispatch;
+    bool single = sites.size() == 1;
+    int n = 0;
+    for (auto& [owner, idx] : sites) {
+      ++n;
+      Index exnLocal = Builder::addVar(getFunction(), Type::i32);
+      Name cppTag = owner->catchTags[idx];
+      Expression* handler = owner->catchBodies[idx];
+
+      ArmRewriter rw;
+      rw.module = getModule();
+      rw.exnLocal = exnLocal;
+      rw.owningTry = owner->name;
+      rw.cppTag = cppTag;
+      rw.walk(handler);
+
+      // The handler must be reachable by FALL-THROUGH for Asyncify's rewind to fast-forward into
+      // it. A bare handler (single arm) or a `br_if`-skip guard (multi-arm) works — but NOT an
+      // `if (flag==n) …`, because Asyncify wraps the `if` in `if (state==Normal)` and skips its
+      // body on rewind, so the suspend inside it is never re-entered.
+      if (single) {
+        dispatch.push_back(handler);
+      } else {
+        Name skip(std::string("__hoist_skip_") + std::to_string(labelCounter++));
+        dispatch.push_back(builder.makeBlock(
+          skip,
+          std::vector<Expression*>{
+            builder.makeBreak(skip, nullptr,
+                              builder.makeBinary(NeInt32,
+                                                 builder.makeLocalGet(flag, Type::i32),
+                                                 builder.makeConst(Literal(int32_t(n))))),
+            handler},
+          Type::none));
+      }
+
+      // The arm captures the payload, sets the flag, and br's out of the escape target (the
+      // block $esc below). The branch is essential for the catch_all case: there the cpp catch is
+      // nested inside the cleanup catch_all, whose body has trailing code (e.g. (unreachable),
+      // emitted because the original handler diverged). Completing into that traps, so we branch
+      // straight past the whole try to the dispatch. For the simple case it is equivalent to
+      // falling through (nothing follows the catch), and the handler stays fall-through-reachable
+      // after block $esc, so Asyncify still rewinds it.
+      owner->catchBodies[idx] = builder.makeBlock(std::vector<Expression*>{
+        builder.makeLocalSet(exnLocal, builder.makePop(Type::i32)),
+        builder.makeLocalSet(flag, builder.makeConst(Literal(int32_t(n)))),
+        builder.makeBreak(escLabel)});
+    }
+
+    // block $done { $flag = 0; <escape target>; br_if $done if $flag == 0; inline handlers }
+    std::vector<Expression*> stmts;
+    stmts.push_back(builder.makeLocalSet(flag, builder.makeConst(Literal(int32_t(0)))));
+    // Build a FRESH Try (like the per-try pass) rather than reusing curr: a reused node carries
+    // stale cached state, and per-try (which makeTry's a fresh node) is the form proven to work.
+    std::vector<Name> escTags(curr->catchTags.begin(), curr->catchTags.end());
+    std::vector<Expression*> escBodies(curr->catchBodies.begin(), curr->catchBodies.end());
+    Expression* escTry = builder.makeTry(curr->name, curr->body, escTags, escBodies, Type::none);
+    // Wrap in block $esc: a caught arm br's here to land just before the dispatch, past any
+    // trailing catch_all code. The normal (no-exception) path falls through the block the same way.
+    stmts.push_back(builder.makeBlock(escLabel, std::vector<Expression*>{escTry}, Type::none));
+    stmts.push_back(builder.makeBreak(
+      doneLabel, nullptr,
+      builder.makeUnary(EqZInt32, builder.makeLocalGet(flag, Type::i32))));
+    for (auto* d : dispatch) {
+      stmts.push_back(d);
+    }
+
+    changed = true;
+    replaceCurrent(builder.makeBlock(doneLabel, stmts, Type::none));
   }
 };
 
