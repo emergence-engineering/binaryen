@@ -150,11 +150,17 @@ struct HoistCppCatches : public WalkerPass<PostWalker<HoistCppCatches>> {
 
     Expression* arm = curr->catchBodies[0];
 
-    SuspendCallFinder finder;
-    finder.module = getModule();
-    finder.walk(arm);
-    if (!finder.found) {
-      return;
+    // hoist-all by default: a transitive or virtual suspend in the arm (KiCad's real shape,
+    // catch -> DisplayErrorMessage -> ShowModal [vtable call_indirect] -> startModal) cannot be
+    // seen by direct-call detection. -O2 prunes the hoists that did not need it. Set
+    // HOIST_ONLY_SUSPEND to restrict to arms with a directly-reachable suspending import.
+    if (getenv("HOIST_ONLY_SUSPEND")) {
+      SuspendCallFinder finder;
+      finder.module = getModule();
+      finder.walk(arm);
+      if (!finder.found) {
+        return;
+      }
     }
 
     if (hoistDebug()) {
