@@ -593,6 +593,10 @@ void PassRegistry::registerPasses() {
   registerPass("unsubtyping",
                "removes unnecessary subtyping relationships",
                createUnsubtypingPass);
+  registerPass(
+    "hoist-cpp-catches",
+    "outline C++ catch arms containing Asyncify suspends (pre-pass for --asyncify)",
+    createHoistCppCatchesPass);
   registerPass("untee",
                "removes local.tees, replacing them with sets and gets",
                createUnteePass);
