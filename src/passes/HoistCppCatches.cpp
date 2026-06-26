@@ -43,6 +43,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -144,6 +145,51 @@ static bool tryWithin(Try* needle, Expression* haystack) {
   f.walk(e);
   return f.found;
 }
+
+// Collects the names of every labeled scope (block/loop/try) defined in a subtree.
+struct LabelCollector : public PostWalker<LabelCollector> {
+  std::set<Name> labels;
+  void visitBlock(Block* curr) {
+    if (curr->name.is()) {
+      labels.insert(curr->name);
+    }
+  }
+  void visitLoop(Loop* curr) {
+    if (curr->name.is()) {
+      labels.insert(curr->name);
+    }
+  }
+  void visitTry(Try* curr) {
+    if (curr->name.is()) {
+      labels.insert(curr->name);
+    }
+  }
+};
+
+// Retargets br / br_if / br_table edges whose label is in `orphans` to `dest`. When a cpp catch arm
+// is hoisted out of its escape target, a branch it makes to a block sitting BETWEEN the escape
+// target and the arm (an LLVM cleanup-pad exit — e.g. the case-6 shape's $block6, which the matched
+// arm br's to when "done") is left dangling. Such an exit meant "the catch region is handled,
+// complete the try", which after hoisting is exactly exiting the new $done block.
+struct BreakRetargeter : public PostWalker<BreakRetargeter> {
+  const std::set<Name>* orphans = nullptr;
+  Name dest;
+  void visitBreak(Break* curr) {
+    if (orphans->count(curr->name)) {
+      curr->name = dest;
+    }
+  }
+  void visitSwitch(Switch* curr) {
+    for (auto& t : curr->targets) {
+      if (orphans->count(t)) {
+        t = dest;
+      }
+    }
+    if (orphans->count(curr->default_)) {
+      curr->default_ = dest;
+    }
+  }
+};
 
 } // anonymous namespace
 
@@ -275,6 +321,14 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
     Name doneLabel(std::string("__hoist_done_") + std::to_string(labelCounter++));
     Name escLabel(std::string("__hoist_esc_") + std::to_string(labelCounter++));
 
+    // Labels defined anywhere in the escape target's subtree. A branch a hoisted arm makes to one of
+    // these (but not to a label internal to the arm itself) lands BETWEEN the escape target and the
+    // arm — e.g. the case-6 cleanup-pad block $block6 the matched arm br's to. After hoisting that is
+    // out of scope, so retarget it to $done (its meaning: "catch handled, complete the try").
+    LabelCollector escScope;
+    Expression* escScopeRoot = curr;
+    escScope.walk(escScopeRoot);
+
     std::vector<Expression*> dispatch;
     // The void single-arm case uses a bare trailing handler. A value-typed target always routes
     // every handler's value into $result through per-arm br_if-skip blocks (the value must flow to
@@ -293,6 +347,24 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
       rw.owningTry = owner->name;
       rw.cppTag = cppTag;
       rw.walk(handler);
+
+      // Retarget branches that escape the arm to a label in the escape target's subtree (orphaned by
+      // hoisting) -> $done. Labels internal to the arm move with it and stay valid, so they are
+      // excluded; labels enclosing the escape target are not in escScope, so they are left intact.
+      LabelCollector armScope;
+      armScope.walk(handler);
+      std::set<Name> orphans;
+      for (auto& l : escScope.labels) {
+        if (!armScope.labels.count(l)) {
+          orphans.insert(l);
+        }
+      }
+      if (!orphans.empty()) {
+        BreakRetargeter retarget;
+        retarget.orphans = &orphans;
+        retarget.dest = doneLabel;
+        retarget.walk(handler);
+      }
 
       // For a value-typed target the handler's value is what the whole expression yields, so route
       // it through $result.
