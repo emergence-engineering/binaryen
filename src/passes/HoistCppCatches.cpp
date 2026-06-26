@@ -50,6 +50,7 @@
 
 #include <ir/utils.h>
 #include <pass.h>
+#include <shared-constants.h>
 #include <wasm-builder.h>
 #include <wasm.h>
 
@@ -166,12 +167,18 @@ struct LabelCollector : public PostWalker<LabelCollector> {
   }
 };
 
-// Retargets br / br_if / br_table edges whose label is in `orphans` to `dest`. When a cpp catch arm
-// is hoisted out of its escape target, a branch it makes to a block sitting BETWEEN the escape
-// target and the arm (an LLVM cleanup-pad exit — e.g. the case-6 shape's $block6, which the matched
-// arm br's to when "done") is left dangling. Such an exit meant "the catch region is handled,
-// complete the try", which after hoisting is exactly exiting the new $done block.
-struct BreakRetargeter : public PostWalker<BreakRetargeter> {
+// Retargets edges orphaned when a cpp catch arm is hoisted out of its escape target — those whose
+// label is in `orphans` (labels in the escape target's subtree but not internal to the arm):
+//  - br / br_if / br_table to such a label (a block sitting BETWEEN the escape target and the arm,
+//    an LLVM cleanup-pad exit, e.g. the case-6 shape's $block6 the matched arm br's to when "done")
+//    -> `dest` ($done): the exit meant "catch region handled, complete the try", which after
+//    hoisting is exactly exiting the new $done block.
+//  - a (try (do …) (delegate $L)) whose $L is orphaned (an LLVM __cxa_end_catch cleanup whose
+//    delegate targeted an enclosing try now hoisted away) -> DELEGATE_CALLER_TARGET. A delegate can
+//    only target a try or the caller (NOT a block, so not $done); re-throwing the cleanup exception
+//    to the caller is the C++ "throw during cleanup -> std::terminate" path, never taken in normal
+//    flow. (DuplicateSymbol shape — "all delegate targets must be valid".)
+struct OrphanRetargeter : public PostWalker<OrphanRetargeter> {
   const std::set<Name>* orphans = nullptr;
   Name dest;
   void visitBreak(Break* curr) {
@@ -187,6 +194,11 @@ struct BreakRetargeter : public PostWalker<BreakRetargeter> {
     }
     if (orphans->count(curr->default_)) {
       curr->default_ = dest;
+    }
+  }
+  void visitTry(Try* curr) {
+    if (curr->isDelegate() && orphans->count(curr->delegateTarget)) {
+      curr->delegateTarget = DELEGATE_CALLER_TARGET;
     }
   }
 };
@@ -360,7 +372,7 @@ struct HoistCppCatches : public WalkerPass<ExpressionStackWalker<HoistCppCatches
         }
       }
       if (!orphans.empty()) {
-        BreakRetargeter retarget;
+        OrphanRetargeter retarget;
         retarget.orphans = &orphans;
         retarget.dest = doneLabel;
         retarget.walk(handler);
